@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Campus Sentry — AI Security System</title>
+  
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd"></script>
+
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Share+Tech+Mono&family=DM+Sans:wght@300;400;500;600&display=swap');
+    :root {
+      --bg: #0a0c10; --surface: #111318; --surface2: #181b22; --border: #252830;
+      --accent: #00e5a0; --accent2: #00b8ff; --danger: #ff3c3c; --warn: #ffaa00;
+      --safe: #00e5a0; --text: #e8eaf0; --muted: #6b7280; --mono: 'Share Tech Mono', monospace;
+    }
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { background: var(--bg); color: var(--text); font-family: 'DM Sans', sans-serif; min-height: 100vh; overflow: hidden; }
+    header { display: flex; align-items: center; justify-content: space-between; padding: 14px 24px; border-bottom: 1px solid var(--border); background: var(--surface); }
+    .logo { display: flex; align-items: center; gap: 10px; font-family: var(--mono); color: var(--accent); letter-spacing: 2px; font-weight: bold; }
+    .main { display: grid; grid-template-columns: 1fr 340px; height: calc(100vh - 57px); }
+    .cam-panel { padding: 20px; display: flex; flex-direction: column; gap: 16px; }
+    .cam-wrapper { position: relative; background: #000; border-radius: 12px; overflow: hidden; border: 1px solid var(--border); aspect-ratio: 16/9; }
+    #videoEl, #canvasEl, #blurCanvas { position: absolute; top:0; left:0; width:100%; height:100%; object-fit: cover; }
+    #canvasEl { z-index: 5; } #blurCanvas { z-index: 6; pointer-events:none; }
+    .alert-overlay { position: absolute; inset: 0; border: 6px solid var(--danger); opacity: 0; z-index: 20; pointer-events: none; transition: opacity 0.2s; }
+    .alert-overlay.active { opacity: 1; animation: flash 0.5s infinite; }
+    @keyframes flash { 0%, 100% { opacity: 1; } 50% { opacity: 0.2; } }
+    .controls { display: flex; gap: 10px; }
+    .btn { padding: 10px 20px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface2); color: white; cursor: pointer; font-family: var(--mono); transition: 0.2s; }
+    .btn.primary { background: var(--accent); color: black; border: none; font-weight: bold; }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .stats-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+    .stat-card { background: var(--surface2); border: 1px solid var(--border); padding: 12px; border-radius: 8px; }
+    .stat-label { font-size: 10px; color: var(--muted); font-family: var(--mono); text-transform: uppercase; }
+    .stat-value { font-size: 20px; font-family: var(--mono); font-weight: bold; }
+    .sidebar { border-left: 1px solid var(--border); background: var(--surface); display: flex; flex-direction: column; }
+    .log-list { flex: 1; overflow-y: auto; padding: 10px; }
+    .log-item { padding: 10px; border-bottom: 1px solid var(--border); font-size: 12px; margin-bottom: 5px; background: rgba(255,255,255,0.02); border-radius: 4px; }
+    .log-item.alert { color: var(--danger); border-left: 4px solid var(--danger); background: rgba(255, 60, 60, 0.05); }
+  </style>
+</head>
+<body>
+
+<header>
+  <div class="logo">CAMPUS SENTRY AI</div>
+  <div id="statusText" style="font-family: var(--mono); font-size: 12px; color: var(--muted);">SYSTEM READY</div>
+</header>
+
+<div class="main">
+  <div class="cam-panel">
+    <div class="cam-wrapper">
+      <video id="videoEl" autoplay muted playsinline></video>
+      <canvas id="canvasEl"></canvas>
+      <canvas id="blurCanvas"></canvas>
+      <div class="alert-overlay" id="alertOverlay"></div>
+    </div>
+
+    <div class="controls">
+      <button class="btn primary" id="startBtn" onclick="initSystem()">Initialize AI Feed</button>
+      <button class="btn" id="blurBtn" onclick="togglePrivacy()">Privacy Filter: OFF</button>
+      <div style="display: flex; align-items: center; gap: 8px; margin-left: 10px;">
+        <input type="checkbox" id="boxToggle" checked>
+        <label for="boxToggle" style="font-size: 10px; color: var(--muted); font-family: var(--mono); cursor: pointer;">SHOW HUD</label>
+      </div>
+    </div>
+
+    <div class="stats-row">
+      <div class="stat-card"><div class="stat-label">Persons</div><div class="stat-value" id="personCount">0</div></div>
+      <div class="stat-card"><div class="stat-label">Alerts</div><div class="stat-value" id="alertCount" style="color: var(--danger);">0</div></div>
+      <div class="stat-card"><div class="stat-label">Peak Velocity</div><div class="stat-value" id="velLevel">0.0</div></div>
+      <div class="stat-card"><div class="stat-label">System State</div><div class="stat-value" id="sysState" style="color: var(--safe);">IDLE</div></div>
+    </div>
+  </div>
+
+  <div class="sidebar">
+    <div style="padding: 15px; border-bottom: 1px solid var(--border); font-family: var(--mono); font-size: 12px; color: var(--muted);">ACTIVITY LOG</div>
+    <div class="log-list" id="logList"></div>
+  </div>
+</div>
+
+<script>
+// --- CONFIGURATION ---
+const CONFIG = {
+  IOU_THRESHOLD: 0.35,      // Minimum overlap to maintain identity
+  DIST_THRESHOLD: 120,      // Fallback distance for fast movement
+  FALL_Y_DROP: 55,          // Pixels for a fall trigger
+  CONFLICT_VELOCITY: 32     // Speed threshold for conflict
+};
+
+const PERSON_STATE = { STANDING: 0, FALLING: 1, DOWN: 2 };
+
+let model = null, stream = null, isBlurOn = false, alertActive = false, alertsTriggered = 0;
+let activeTracks = []; 
+
+const video = document.getElementById('videoEl');
+const canvas = document.getElementById('canvasEl');
+const bCanvas = document.getElementById('blurCanvas');
+const ctx = canvas.getContext('2d');
+const bctx = bCanvas.getContext('2d');
+
+async function initSystem() {
+    if (stream) return; 
+    const btn = document.getElementById('startBtn');
+    btn.disabled = true;
+    btn.innerText = "Syncing AI...";
+    model = await cocoSsd.load();
+    document.getElementById('statusText').innerText = "MODEL READY. ACCESSING CAMERA...";
+
+    try {
+        stream = await navigator.mediaDevices.getUserMedia({ 
+            video: { width: 1280, height: 720 }, audio: false 
+        });
+        video.srcObject = stream;
+        video.onloadedmetadata = () => {
+            canvas.width = bCanvas.width = video.videoWidth;
+            canvas.height = bCanvas.height = video.videoHeight;
+            document.getElementById('sysState').innerText = "ACTIVE";
+            detect();
+        };
+    } catch (err) {
+        btn.disabled = false;
+        document.getElementById('statusText').innerText = "CAMERA ERROR.";
+    }
+}
+
+/**
+ * Calculates Intersection Over Union (IoU) to prevent ID swapping
+ */
+function getIoU(boxA, boxB) {
+    const xA = Math.max(boxA[0], boxB[0]);
+    const yA = Math.max(boxA[1], boxB[1]);
+    const xB = Math.min(boxA[0] + boxA[2], boxB[0] + boxB[2]);
+    const yB = Math.min(boxA[1] + boxA[3], boxB[1] + boxB[3]);
+    
+    const interArea = Math.max(0, xB - xA) * Math.max(0, yB - yA);
+    const boxAArea = boxA[2] * boxA[3];
+    const boxBArea = boxB[2] * boxB[3];
+    
+    return interArea / (boxAArea + boxBArea - interArea);
+}
+
+async function detect() {
+    const predictions = await model.detect(video);
+    const persons = predictions.filter(p => p.class === 'person' && p.score > 0.60);
+    
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    bctx.clearRect(0, 0, bCanvas.width, bCanvas.height);
+    document.getElementById('personCount').innerText = persons.length;
+
+    let nextTracks = [];
+    let frameMaxVel = 0;
+
+    persons.forEach((person, idx) => {
+        const [x, y, w, h] = person.bbox;
+        const cx = x + w/2;
+        const cy = y + h/2;
+
+        // 1. ADVANCED TRACKING: IoU First, Distance Second
+        let bestTrack = null;
+        let maxOverlap = -1;
+
+        activeTracks.forEach(track => {
+            if (track.claimed) return;
+            const last = track.hist[track.hist.length - 1];
+            const iou = getIoU(person.bbox, [last.x - last.w/2, last.y - last.h/2, last.w, last.h]);
+            
+            if (iou > maxOverlap && iou > CONFIG.IOU_THRESHOLD) {
+                maxOverlap = iou;
+                bestTrack = track;
+            }
+        });
+
+        // Fallback for fast movement where boxes might not overlap
+        if (!bestTrack) {
+            let minDist = Infinity;
+            activeTracks.forEach(track => {
+                if (track.claimed) return;
+                const last = track.hist[track.hist.length - 1];
+                const d = Math.hypot(cx - last.x, cy - last.y);
+                if (d < minDist && d < CONFIG.DIST_THRESHOLD) {
+                    minDist = d;
+                    bestTrack = track;
+                }
+            });
+        }
+
+        let hist, state, downFrames;
+        if (bestTrack) {
+            bestTrack.claimed = true;
+            hist = bestTrack.hist;
+            state = bestTrack.state;
+            downFrames = bestTrack.downFrames || 0;
+        } else {
+            hist = []; state = PERSON_STATE.STANDING; downFrames = 0;
+        }
+
+        hist.push({ x: cx, y: cy, w: w, h: h, bboxY: y });
+        if (hist.length > 12) hist.shift();
+
+        // 2. BEHAVIORAL CALCULATIONS
+        let velocity = 0;
+        if (hist.length >= 2) {
+            velocity = Math.hypot(cx - hist[hist.length - 2].x, cy - hist[hist.length - 2].y);
+            if (velocity > frameMaxVel) frameMaxVel = velocity;
+        }
+
+        // Fall State Logic
+        const aspect = h/w;
+        if (state === PERSON_STATE.STANDING && hist.length >= 4) {
+            const drop = cy - hist[0].y;
+            if (drop > CONFIG.FALL_Y_DROP && velocity > 15) state = PERSON_STATE.FALLING;
+        } else if (state === PERSON_STATE.FALLING) {
+            if (aspect < 1.1 && velocity < 10) state = PERSON_STATE.DOWN;
+        }
+
+        if (aspect > 1.3) { state = PERSON_STATE.STANDING; downFrames = 0; }
+        if (state === PERSON_STATE.DOWN) {
+            downFrames++;
+            if (downFrames === 6) triggerAlert("CRITICAL FALL", "Impact confirmed at ground level.");
+        }
+
+        // Conflict Detection
+        persons.forEach((other, oIdx) => {
+            if (idx >= oIdx) return;
+            const [ox, oy, ow, oh] = other.bbox;
+            const dist = Math.hypot(cx - (ox + ow/2), cy - (oy + oh/2));
+            if (dist < (w + ow)/1.8 && velocity > CONFIG.CONFLICT_VELOCITY) {
+                triggerAlert("PHYSICAL CONFLICT", `Kinetic interaction detected.`);
+            }
+        });
+
+        nextTracks.push({ hist, state, downFrames, claimed: false });
+
+        // 3. UI RENDERING
+        if (isBlurOn) {
+            bctx.save();
+            bctx.filter = 'blur(30px) brightness(0.7)';
+            bctx.drawImage(video, x, y, w, h, x, y, w, h);
+            bctx.restore();
+        }
+
+        if (document.getElementById('boxToggle').checked) {
+            let color = state === PERSON_STATE.DOWN ? 'var(--danger)' : (state === PERSON_STATE.FALLING ? 'var(--warn)' : 'var(--accent)');
+            ctx.strokeStyle = color; ctx.lineWidth = 2;
+            ctx.strokeRect(x, y, w, h);
+            ctx.fillStyle = color; ctx.font = "11px Share Tech Mono";
+            const label = Object.keys(PERSON_STATE).find(k => PERSON_STATE[k] === state);
+            ctx.fillText(`${label} [V:${velocity.toFixed(0)}]`, x, y - 6);
+        }
+    });
+
+    document.getElementById('velLevel').innerText = frameMaxVel.toFixed(1);
+    activeTracks = nextTracks;
+    requestAnimationFrame(detect);
+}
+
+function triggerAlert(type, msg) {
+    if (alertActive) return;
+    alertActive = true;
+    alertsTriggered++;
+    document.getElementById('alertCount').innerText = alertsTriggered;
+    document.getElementById('alertOverlay').classList.add('active');
+    
+    const log = document.getElementById('logList');
+    const item = document.createElement('div');
+    item.className = 'log-item alert';
+    item.innerHTML = `<strong>[${type}]</strong> ${msg}<br><small>${new Date().toLocaleTimeString()}</small>`;
+    log.prepend(item);
+
+    const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.connect(gain); gain.connect(audioCtx.destination);
+    osc.frequency.value = type.includes("FALL") ? 440 : 880;
+    osc.start(); osc.stop(audioCtx.currentTime + 0.2);
+
+    setTimeout(() => {
+        alertActive = false;
+        document.getElementById('alertOverlay').classList.remove('active');
+    }, 4000);
+}
+
+function togglePrivacy() {
+    isBlurOn = !isBlurOn;
+    const btn = document.getElementById('blurBtn');
+    btn.innerText = isBlurOn ? "Privacy Filter: ON" : "Privacy Filter: OFF";
+    btn.style.color = isBlurOn ? "var(--accent)" : "white";
+}
+</script>
+</body>
+</html>
